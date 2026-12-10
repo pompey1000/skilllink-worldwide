@@ -10,7 +10,7 @@
 .hiring-summary{display:flex;flex-wrap:wrap;gap:9px;margin:14px 0}.hiring-count{display:flex;flex-direction:column;gap:3px;border:1px solid #d6e7e1;background:#f4faf8;padding:11px 13px;border-radius:12px;min-width:106px}.hiring-count strong{font-size:21px}.hiring-count span{font-size:12px;color:#375c52}
 .application-head{display:flex;gap:12px;justify-content:space-between;align-items:center;flex-wrap:wrap}.application-head h3{margin:0}.applicant-actions{border-top:1px solid #dbe6e9;margin-top:14px;padding-top:10px}.applicant-actions label{margin:4px 0}.applicant-actions select{max-width:260px}
 .company-topnav{max-width:80%;overflow-x:auto;white-space:nowrap}
-</style></head><body><header><strong>Skill Link Worldwide</strong><nav class="company-topnav"><a class="company-signin" href="#auth">🔐 Company Sign In</a><a href="#company">Company Account</a><a href="#hiring">Hire Workers</a><a href="#applicants">Applications</a><a href="/shifts.html">Shift Pilot</a><a href="#board">Contracts</a><a href="/">Home</a></nav></header><main>
+.roster-worker{margin:.6rem 0}.roster-photo{width:60px;height:60px;object-fit:cover;border-radius:8px;vertical-align:middle;margin-right:.5rem}</style></head><body><header><strong>Skill Link Worldwide</strong><nav class="company-topnav"><a class="company-signin" href="#auth">🔐 Company Sign In</a><a href="#company">Company Account</a><a href="#hiring">Hire Workers</a><a href="#applicants">Applications</a><a class="hidden" id="attendance-link" href="#attendance">Attendance</a><a href="/shifts.html">Shift Pilot</a><a href="#board">Contracts</a><a href="/">Home</a></nav></header><main>
 <h1>Company Account</h1><p class="notice"><strong>New: Shift Marketplace Pilot.</strong> Create and manage test shifts and worker requests on the <a href="/shifts.html">Skill Link Shift Board</a>. This is not live staffing; payroll and payments are disabled.</p><p class="muted">For Charlotte-area businesses: use your own company login to request verification, post staffing needs, or bid on open contracts.</p><p>Post staffing or project opportunities, compare company bids, and review proposed Skill Link fees. <strong>Test mode:</strong> no billing, payroll, or payments are active.</p>
 <div class="notice">Only approved business accounts can post contracts or send bids. Signing up does not grant approval. Awards are records of selection, not legally binding staffing agreements or payments. The proposed platform fee is <strong>10% of the selected bid</strong>, subject to separate agreement. The $500 temp-to-permanent conversion fee is separate.</div>
 <section id="auth"><h2>Business account login</h2><div id="signin"><div class="grid"><div><label>Email</label><input id="email" type="email" autocomplete="email"></div><div><label>Password</label><input id="password" type="password" autocomplete="current-password"></div></div><button id="login">Sign in</button><a href="/#account">Create your company login</a></div><div id="signed" class="hidden"><p id="signed-email"></p><button class="alt" id="logout">Sign out</button></div><p id="message" role="status"></p></section>
@@ -24,6 +24,10 @@
 <button type="submit">Create Worker Application Link</button><p id="opening-status" role="status"></p></form>
 <div id="opening-list"></div>
 </section>
+<section id="attendance" class="hidden"><h2>Test shift attendance</h2>
+<label for="attendance-day">Shift date</label><input type="date" id="attendance-day">
+<button id="attendance-refresh" type="button" class="alt">Refresh attendance</button>
+<p id="attendance-status" role="status"></p><div id="attendance-list"></div></section>
 <section id="applicants" class="hidden"><h2>Company Hiring Dashboard</h2>
 <p class="muted">Review applicants, filter by hiring stage, and keep track of their progress. Applications are private to your approved company. Changing a status is internal tracking only; it does not send a message, schedule an interview, or make a job offer.</p>
 <div class="hiring-summary" id="hiring-summary" aria-label="Applicant totals"></div>
@@ -43,12 +47,74 @@ let client=null,user=null,company=null,admin=false;
 if(window.supabase)client=window.supabase.createClient('https://iiaskaknyfenglihfrpo.supabase.co','sb_publishable_W21KLGIbvYUAQuE4Sgvs9A_pKK5SaWT');
 else $('message').textContent='Unable to load sign-in service.';
 function notice(s){$('message').textContent=s}
+let attendanceVersion = 0;
+const attendanceDay = $('attendance-day');
+attendanceDay.valueAsNumber = Date.now() - new Date().getTimezoneOffset() * 60000;
+function attendanceState(worker, start, now) {
+ if (worker.clock_out_at) return 'Clocked out';
+ if (worker.clock_in_at) return 'Clocked in';
+ return now < Date.parse(start) ? 'Scheduled' : 'No clock-in recorded';
+}
+async function loadAttendance() {
+ const version = ++attendanceVersion;
+ const owner = user?.id;
+ const list = $('attendance-list');
+ const status = $('attendance-status');
+ list.replaceChildren();
+ if (!owner || company?.user_id !== owner || company.status !== 'approved') return;
+ const start = new Date(attendanceDay.value + 'T00:00:00');
+ if (!Number.isFinite(start.getTime())) { status.textContent = 'Choose a shift date.'; return; }
+ const end = new Date(start);
+ end.setDate(end.getDate() + 1);
+ status.textContent = 'Loading attendance…';
+ const {data,error} = await client.from('skilllink_shifts')
+   .select('id,title,location,start_at,end_at,skilllink_shift_requests(worker_id,worker_name,status,clock_in_at,clock_out_at)')
+   .eq('company_id',owner).lt('start_at',end.toISOString()).gt('end_at',start.toISOString()).order('start_at');
+ if (version !== attendanceVersion || user?.id !== owner) return;
+ if (error) { status.textContent = 'Attendance unavailable. Refresh to try again.'; return; }
+ const rosterStatus = w => w.status === 'assigned' || w.status === 'completed';
+ const ids = [...new Set(data.flatMap(shift => shift.skilllink_shift_requests.filter(rosterStatus).map(w => w.worker_id)))];
+ const photos = new Map();
+ for (let offset = 0; offset < ids.length; offset += 100) {
+   const result = await client.from('provider_profiles').select('user_id,profile_photo_path').in('user_id',ids.slice(offset,offset+100));
+   if (version !== attendanceVersion || user?.id !== owner) return;
+   for (const profile of result.data || []) {
+     const path = profile.profile_photo_path;
+     if (path && path.startsWith(profile.user_id + '/')) {
+       photos.set(profile.user_id,client.storage.from('worker-avatars').getPublicUrl(path).data.publicUrl);
+     }
+   }
+ }
+ const now = Date.now();
+ const time = value => new Date(value).toLocaleTimeString([], {hour:'numeric',minute:'2-digit'});
+ for (const shift of data) {
+   const card = document.createElement('article');
+   card.className = 'card';
+   const workers = shift.skilllink_shift_requests.filter(rosterStatus);
+   const rows = workers.map(w => {
+     const label = attendanceState(w,shift.start_at,now);
+     const punches = [w.clock_in_at && 'In ' + time(w.clock_in_at), w.clock_out_at && 'Out ' + time(w.clock_out_at)].filter(Boolean);
+     const photo = photos.get(w.worker_id);
+     const portrait = photo ? '<img class="roster-photo" src="' + escapeHTML(photo) + '" alt="Worker profile photo" loading="lazy">' : '<small>Photo unavailable</small>';
+     return '<li class="roster-worker">' + portrait + ' <strong>' + escapeHTML(w.worker_name) + '</strong> · ' + label + (punches.length ? ' · ' + punches.join(' / ') : '') + '</li>';
+   });
+   card.innerHTML = '<h3>' + escapeHTML(shift.title) + '</h3><p>' + escapeHTML(shift.location) + ' · ' + escapeHTML(new Date(shift.start_at).toLocaleString()) + '</p>' +
+     (rows.length ? '<ul>' + rows.join('') + '</ul>' : '<p>No workers assigned.</p>');
+   list.append(card);
+ }
+ status.textContent = data.length ? 'Updated ' + time(now) : 'No shifts scheduled for this date.';
+}
+attendanceDay.addEventListener('change',loadAttendance);
+$('attendance-refresh').addEventListener('click',loadAttendance);
+setInterval(() => {
+ if (!document.hidden && !$('attendance').classList.contains('hidden')) loadAttendance();
+},60000);
 async function startup(){
  if(!client)return;
  const {data:{session}}=await client.auth.getSession();user=session?.user||null;
  $('signin').classList.toggle('hidden',!!user);$('signed').classList.toggle('hidden',!user);
  $('signed-email').textContent=user?'Signed in as '+user.email:'';
- company=null;admin=false;$('post').classList.add('hidden');$('register').classList.add('hidden');$('admin').classList.add('hidden');$('hiring').classList.add('hidden');$('applicants').classList.add('hidden');
+ company=null;admin=false;++attendanceVersion;$('attendance-list').replaceChildren();$('attendance').classList.add('hidden');$('attendance-link').classList.add('hidden');$('post').classList.add('hidden');$('register').classList.add('hidden');$('admin').classList.add('hidden');$('hiring').classList.add('hidden');$('applicants').classList.add('hidden');
  if(!user){$('company-status').textContent='Sign in to register your company.';$('contracts').innerHTML='';$('fee-list').innerHTML='';$('board-status').textContent='Sign in to browse.';return;}
  let r=await client.from('business_accounts').select('user_id,company_name,status').eq('user_id',user.id).maybeSingle();
  if(r.error){$('company-status').textContent='Company database setup needed: '+r.error.message;return;}
@@ -56,9 +122,10 @@ async function startup(){
  if(!company){$('company-status').textContent='Register your company to request approval.';$('register').classList.remove('hidden')}
  else{$('company-status').textContent=company.company_name+' — '+company.status+(company.status==='pending'?'. Skill Link must approve your application.':'');}
  $('post').classList.toggle('hidden',company?.status!=='approved');$('hiring').classList.toggle('hidden',company?.status!=='approved');$('applicants').classList.toggle('hidden',company?.status!=='approved');
+ $('attendance').classList.toggle('hidden',company?.status!=='approved');$('attendance-link').classList.toggle('hidden',company?.status!=='approved');
  const check=await client.rpc('is_skilllink_admin');admin=check.data===true&&!check.error;
  if(admin){$('admin').classList.remove('hidden');await loadAdmin()}
- await Promise.all([loadBoard(),loadFees(),loadOpenings(),loadApplicants()]);
+ await Promise.all([loadBoard(),loadFees(),loadOpenings(),loadApplicants(),loadAttendance()]);
 }
 $('login').addEventListener('click',async()=>{if(!client)return;notice('Signing in…');const {error}=await client.auth.signInWithPassword({email:$('email').value.trim(),password:$('password').value});notice(error?'Sign-in failed: '+error.message:'Signed in.');if(!error)await startup()});
 $('logout').addEventListener('click',async()=>{await client.auth.signOut();user=null;notice('Signed out.');await startup()});
