@@ -156,13 +156,14 @@ async function loadWorkerShiftSummary() {
  summary.textContent = 'Loading your shifts…';
  try {
   let nextShift = null;
+  const recorded = [];
   let earnedCents = 0;
   let missingTime = false;
   const now = Date.now();
   const pageSize = 250;
   for (let offset = 0; ; offset += pageSize) {
    const {data, error} = await db.from('skilllink_shift_requests')
-    .select('id,status,clock_in_at,clock_out_at,skilllink_shifts(title,location,start_at,end_at,pay_cents)')
+    .select('id,status,company_approved_at,clock_in_at,clock_out_at,skilllink_shifts(title,location,start_at,end_at,pay_cents)')
     .eq('worker_id', workerId).in('status', ['assigned', 'completed'])
     .order('id').range(offset, offset + pageSize - 1);
    if (currentLoad !== shiftSummaryLoad) return;
@@ -170,6 +171,7 @@ async function loadWorkerShiftSummary() {
    for (const request of data) {
     const shift = request.skilllink_shifts;
     if (!shift) throw new Error('Shift details unavailable');
+    if (request.clock_in_at || request.clock_out_at || request.status === 'completed') recorded.push({request, shift});
     if (request.status === 'assigned') {
      if (!request.clock_out_at && Date.parse(shift.end_at) > now &&
          (!nextShift || Date.parse(shift.start_at) < Date.parse(nextShift.start_at))) nextShift = shift;
@@ -189,12 +191,27 @@ async function loadWorkerShiftSummary() {
   const shiftText = nextShift ? '<strong>' + safe(nextShift.title) + '</strong><br>' +
    safe(time(nextShift.start_at)) + ' – ' + safe(time(nextShift.end_at)) + '<br>' + safe(nextShift.location) :
    'No assigned shift on your schedule.';
+  const rows = recorded.sort((a,b) => Date.parse(b.shift.start_at) - Date.parse(a.shift.start_at)).map(({request,shift}) => {
+   const duration = Date.parse(request.clock_out_at) - Date.parse(request.clock_in_at);
+   const valid = Number.isFinite(duration) && duration >= 0;
+   const hours = valid ? duration / 3600000 : null;
+   const complete = request.clock_out_at || request.status === 'completed';
+   const state = !complete ? 'Clocked in' : !valid ? 'Time needs review' :
+     request.company_approved_at || request.status === 'completed' ? 'Hours approved' : 'Awaiting hours approval';
+   const amount = valid && Number.isInteger(shift.pay_cents) ? money(Math.round(hours * shift.pay_cents)) : 'Pending';
+   return '<article class="tile"><h4>' + safe(shift.title) + '</h4><p>' + safe(time(shift.start_at)) + ' · ' + state + '</p>' +
+     '<p>Clock in: ' + (request.clock_in_at ? safe(time(request.clock_in_at)) : 'Missing') +
+     '<br>Clock out: ' + (request.clock_out_at ? safe(time(request.clock_out_at)) : 'Pending') + '</p>' +
+     '<p>Recorded hours: ' + (valid ? hours.toFixed(2) : 'Pending') + '<br>Estimated base pay: ' + amount + '</p></article>';
+  });
   summary.innerHTML = '<div class="steps"><article class="tile"><h3>' +
    (nextShift && Date.parse(nextShift.start_at) <= now ? 'Current shift' : 'Your next shift') +
    '</h3><p>' + shiftText + '</p><a href="/shifts.html#worker">My shifts</a></article>' +
    '<article class="tile"><h3>Estimated test earnings</h3><p><strong>' + money(earnedCents) +
    '</strong></p><small>All completed pilot shifts · recorded hours × hourly rate. Test amounts only.</small>' +
-   (missingTime ? '<p>Some completed shifts have incomplete records and are excluded.</p>' : '') + '</article></div>';
+   (missingTime ? '<p>Some completed shifts have incomplete records and are excluded.</p>' : '') + '</article></div>' +
+   '<h3>My hours and pay</h3><p>Test shifts only. Base pay estimates exclude overtime adjustments and deductions. No payment is issued for test shifts.</p>' +
+   (rows.join('') || '<p>No recorded shift hours yet.</p>');
  } catch {
   if (currentLoad === shiftSummaryLoad) summary.textContent = 'Shift details are unavailable. Try Refresh dashboard.';
  }
