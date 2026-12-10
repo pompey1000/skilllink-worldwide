@@ -10,7 +10,7 @@
 .hiring-summary{display:flex;flex-wrap:wrap;gap:9px;margin:14px 0}.hiring-count{display:flex;flex-direction:column;gap:3px;border:1px solid #d6e7e1;background:#f4faf8;padding:11px 13px;border-radius:12px;min-width:106px}.hiring-count strong{font-size:21px}.hiring-count span{font-size:12px;color:#375c52}
 .application-head{display:flex;gap:12px;justify-content:space-between;align-items:center;flex-wrap:wrap}.application-head h3{margin:0}.applicant-actions{border-top:1px solid #dbe6e9;margin-top:14px;padding-top:10px}.applicant-actions label{margin:4px 0}.applicant-actions select{max-width:260px}
 .company-topnav{max-width:80%;overflow-x:auto;white-space:nowrap}
-</style></head><body><header><strong>Skill Link Worldwide</strong><nav class="company-topnav"><a class="company-signin" href="#auth">🔐 Company Sign In</a><a href="#company">Company Account</a><a href="#hiring">Hire Workers</a><a href="#applicants">Applications</a><a class="hidden" id="attendance-link" href="#attendance">Attendance</a><a href="/shifts.html">Shift Pilot</a><a href="#board">Contracts</a><a href="/">Home</a></nav></header><main>
+.roster-worker{margin:.6rem 0}.roster-photo{width:60px;height:60px;object-fit:cover;border-radius:8px;vertical-align:middle;margin-right:.5rem}</style></head><body><header><strong>Skill Link Worldwide</strong><nav class="company-topnav"><a class="company-signin" href="#auth">🔐 Company Sign In</a><a href="#company">Company Account</a><a href="#hiring">Hire Workers</a><a href="#applicants">Applications</a><a class="hidden" id="attendance-link" href="#attendance">Attendance</a><a href="/shifts.html">Shift Pilot</a><a href="#board">Contracts</a><a href="/">Home</a></nav></header><main>
 <h1>Company Account</h1><p class="notice"><strong>New: Shift Marketplace Pilot.</strong> Create and manage test shifts and worker requests on the <a href="/shifts.html">Skill Link Shift Board</a>. This is not live staffing; payroll and payments are disabled.</p><p class="muted">For Charlotte-area businesses: use your own company login to request verification, post staffing needs, or bid on open contracts.</p><p>Post staffing or project opportunities, compare company bids, and review proposed Skill Link fees. <strong>Test mode:</strong> no billing, payroll, or payments are active.</p>
 <div class="notice">Only approved business accounts can post contracts or send bids. Signing up does not grant approval. Awards are records of selection, not legally binding staffing agreements or payments. The proposed platform fee is <strong>10% of the selected bid</strong>, subject to separate agreement. The $500 temp-to-permanent conversion fee is separate.</div>
 <section id="auth"><h2>Business account login</h2><div id="signin"><div class="grid"><div><label>Email</label><input id="email" type="email" autocomplete="email"></div><div><label>Password</label><input id="password" type="password" autocomplete="current-password"></div></div><button id="login">Sign in</button><a href="/#account">Create your company login</a></div><div id="signed" class="hidden"><p id="signed-email"></p><button class="alt" id="logout">Sign out</button></div><p id="message" role="status"></p></section>
@@ -68,20 +68,35 @@ async function loadAttendance() {
  end.setDate(end.getDate() + 1);
  status.textContent = 'Loading attendance…';
  const {data,error} = await client.from('skilllink_shifts')
-   .select('id,title,location,start_at,end_at,skilllink_shift_requests(worker_name,status,clock_in_at,clock_out_at)')
+   .select('id,title,location,start_at,end_at,skilllink_shift_requests(worker_id,worker_name,status,clock_in_at,clock_out_at)')
    .eq('company_id',owner).lt('start_at',end.toISOString()).gt('end_at',start.toISOString()).order('start_at');
  if (version !== attendanceVersion || user?.id !== owner) return;
  if (error) { status.textContent = 'Attendance unavailable. Refresh to try again.'; return; }
+ const rosterStatus = w => w.status === 'assigned' || w.status === 'completed';
+ const ids = [...new Set(data.flatMap(shift => shift.skilllink_shift_requests.filter(rosterStatus).map(w => w.worker_id)))];
+ const photos = new Map();
+ for (let offset = 0; offset < ids.length; offset += 100) {
+   const result = await client.from('provider_profiles').select('user_id,profile_photo_path').in('user_id',ids.slice(offset,offset+100));
+   if (version !== attendanceVersion || user?.id !== owner) return;
+   for (const profile of result.data || []) {
+     const path = profile.profile_photo_path;
+     if (path && path.startsWith(profile.user_id + '/')) {
+       photos.set(profile.user_id,client.storage.from('worker-avatars').getPublicUrl(path).data.publicUrl);
+     }
+   }
+ }
  const now = Date.now();
  const time = value => new Date(value).toLocaleTimeString([], {hour:'numeric',minute:'2-digit'});
  for (const shift of data) {
    const card = document.createElement('article');
    card.className = 'card';
-   const workers = shift.skilllink_shift_requests.filter(w => ['assigned','completed'].includes(w.status));
+   const workers = shift.skilllink_shift_requests.filter(rosterStatus);
    const rows = workers.map(w => {
      const label = attendanceState(w,shift.start_at,now);
      const punches = [w.clock_in_at && 'In ' + time(w.clock_in_at), w.clock_out_at && 'Out ' + time(w.clock_out_at)].filter(Boolean);
-     return '<li><strong>' + escapeHTML(w.worker_name) + '</strong> · ' + label + (punches.length ? ' · ' + punches.join(' / ') : '') + '</li>';
+     const photo = photos.get(w.worker_id);
+     const portrait = photo ? '<img class="roster-photo" src="' + escapeHTML(photo) + '" alt="Worker profile photo" loading="lazy">' : '<small>Photo unavailable</small>';
+     return '<li class="roster-worker">' + portrait + ' <strong>' + escapeHTML(w.worker_name) + '</strong> · ' + label + (punches.length ? ' · ' + punches.join(' / ') : '') + '</li>';
    });
    card.innerHTML = '<h3>' + escapeHTML(shift.title) + '</h3><p>' + escapeHTML(shift.location) + ' · ' + escapeHTML(new Date(shift.start_at).toLocaleString()) + '</p>' +
      (rows.length ? '<ul>' + rows.join('') + '</ul>' : '<p>No workers assigned.</p>');
