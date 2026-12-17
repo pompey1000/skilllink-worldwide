@@ -16,7 +16,7 @@
 <section id="auth"><h2>Business account login</h2><div id="signin"><div class="grid"><div><label>Email</label><input id="email" type="email" autocomplete="email"></div><div><label>Password</label><input id="password" type="password" autocomplete="current-password"></div></div><button id="login">Sign in</button><a href="/#account">Create your company login</a></div><div id="signed" class="hidden"><p id="signed-email"></p><button class="alt" id="logout">Sign out</button></div><p id="message" role="status"></p></section>
 <section id="company"><h2>Company registration & verification</h2><p id="company-status">Sign in to check your company status.</p><form id="register" class="hidden"><div class="grid"><div><label>Business name</label><input name="company" maxlength="160" required></div><div><label>Company email</label><input name="contact" type="email" maxlength="254" required></div><div><label>City / state</label><input name="city" maxlength="160" placeholder="Charlotte, NC" required></div></div><button type="submit">Request company approval</button></form></section>
 <section id="hiring" class="hidden"><h2>Hire workers — share an application link</h2>
-<p>Post a job opening and copy its private application link to send to workers by text, email, or social media. Applicants can complete the form without creating an account. Their information goes only to your company’s secure applicant inbox.</p>
+<p>Post a job opening and copy its private application link to send to workers by text, email, or social media. Applicants can complete the form without creating an account. Your company and authorized Skill Link recruiting administrators can review applications.</p>
 <form id="opening-form"><div class="grid">
 <div><label for="opening-title">Job title</label><input id="opening-title" minlength="4" maxlength="160" required placeholder="Warehouse Associate"></div>
 <div><label for="opening-location">Job location</label><input id="opening-location" minlength="2" maxlength="160" required placeholder="Charlotte, NC"></div>
@@ -24,12 +24,12 @@
 <button type="submit">Create Worker Application Link</button><p id="opening-status" role="status"></p></form>
 <div id="opening-list"></div>
 </section>
-<section id="applicants" class="hidden"><h2>Company Hiring Dashboard</h2>
-<p class="muted">Review applicants, filter by hiring stage, and keep track of their progress. Applications are private to your approved company. Changing a status is internal tracking only; it does not send a message, schedule an interview, or make a job offer.</p>
+<section id="applicants" class="hidden"><h2>Applicant dashboard</h2>
+<p class="muted">Review applicants, filter by hiring stage, and keep track of their progress. Your company and authorized Skill Link administrators share hiring stages. Changing a status is internal tracking only; it does not send a message, schedule an interview, or make a job offer.</p>
 <div class="hiring-summary" id="hiring-summary" aria-label="Applicant totals"></div>
 <div class="grid"><div><label for="applicant-filter">Show applicants</label>
 <select id="applicant-filter"><option value="all">All applicants</option><option value="new">New</option><option value="under_review">Under Review</option><option value="interview">Interview</option><option value="hired">Hired</option><option value="not_selected">Not Selected</option></select></div>
-<div><label for="applicant-search">Search name or job</label><input id="applicant-search" placeholder="Search your applicants"></div></div>
+<div><label for="applicant-search">Search applicants or openings</label><input id="applicant-search" placeholder="Search your applicants"></div></div>
 <button class="alt" id="applicants-refresh" type="button">Refresh Applications</button>
 <p id="applicants-status" role="status" aria-live="polite"></p><div id="applicants-list"></div>
 </section>
@@ -48,6 +48,7 @@ async function startup(){
  const {data:{session}}=await client.auth.getSession();user=session?.user||null;
  $('signin').classList.toggle('hidden',!!user);$('signed').classList.toggle('hidden',!user);
  $('signed-email').textContent=user?'Signed in as '+user.email:'';
+ clearApplicants();
  company=null;admin=false;$('post').classList.add('hidden');$('register').classList.add('hidden');$('admin').classList.add('hidden');$('hiring').classList.add('hidden');$('applicants').classList.add('hidden');
  if(!user){$('company-status').textContent='Sign in to register your company.';$('contracts').innerHTML='';$('fee-list').innerHTML='';$('board-status').textContent='Sign in to browse.';return;}
  let r=await client.from('business_accounts').select('user_id,company_name,status').eq('user_id',user.id).maybeSingle();
@@ -57,7 +58,7 @@ async function startup(){
  else{$('company-status').textContent=company.company_name+' — '+company.status+(company.status==='pending'?'. Skill Link must approve your application.':'');}
  $('post').classList.toggle('hidden',company?.status!=='approved');$('hiring').classList.toggle('hidden',company?.status!=='approved');$('applicants').classList.toggle('hidden',company?.status!=='approved');
  const check=await client.rpc('is_skilllink_admin');admin=check.data===true&&!check.error;
- if(admin){$('admin').classList.remove('hidden');await loadAdmin()}
+ if(admin){$('applicants').classList.remove('hidden');$('admin').classList.remove('hidden');await loadAdmin()}
  await Promise.all([loadBoard(),loadFees(),loadOpenings(),loadApplicants()]);
 }
 $('login').addEventListener('click',async()=>{if(!client)return;notice('Signing in…');const {error}=await client.auth.signInWithPassword({email:$('email').value.trim(),password:$('password').value});notice(error?'Sign-in failed: '+error.message:'Signed in.');if(!error)await startup()});
@@ -99,14 +100,47 @@ let applicantRows=[], applicantJobNames={};
 $('applicants-refresh').addEventListener('click',loadApplicants);
 $('applicant-filter').addEventListener('change',renderApplicants);
 $('applicant-search').addEventListener('input',renderApplicants);
+let applicantVersion = 0;
+function clearApplicants(){
+ applicantVersion++;
+ applicantRows=[];
+ applicantJobNames={};
+ $('applicants-list').replaceChildren();
+ $('hiring-summary').replaceChildren();
+ $('applicants-status').textContent='';
+}
 async function loadApplicants(){
+ clearApplicants();
+ const version = applicantVersion;
+ const owner = user?.id;
+ const stale = () => version !== applicantVersion || user?.id !== owner;
+ if (admin && owner) {
+  const rows = [];
+  $('applicants-status').textContent='Loading applications…';
+  for (let offset=0; ; offset+=100) {
+   const page = await client.rpc('skilllink_admin_applicants').range(offset,offset+99);
+   if (stale() || !admin) return;
+   if (page.error) {
+    $('applicants-status').textContent='Admin applications unavailable. Try refreshing.';
+    return;
+   }
+   rows.push(...page.data);
+   if (page.data.length < 100) break;
+  }
+  applicantJobNames=Object.fromEntries(rows.map(row=>[row.opening_id, row.company_name+' · '+row.title]));
+  applicantRows=rows;
+  renderApplicants();
+  return;
+ }
  if(company?.status!=='approved'||!user){applicantRows=[];$('applicants-list').innerHTML='';$('hiring-summary').innerHTML='';return}
  const openings=await client.from('company_job_openings').select('id,title').eq('company_id',user.id).limit(200);
+ if(stale())return;
  if(openings.error){$('applicants-status').textContent='Setup required: '+openings.error.message;return}
  applicantJobNames=Object.fromEntries((openings.data||[]).map(j=>[j.id,j.title]));
  const {data,error}=await client.from('company_worker_applications')
  .select('id,opening_id,full_name,email,phone,city,experience,availability,message,review_status,created_at')
  .eq('company_id',user.id).order('created_at',{ascending:false}).limit(100);
+ if(stale())return;
  if(error){$('applicants-status').textContent='Hiring dashboard setup required: '+error.message;$('applicants-list').innerHTML='';return}
  applicantRows=data||[];renderApplicants();
 }
@@ -135,16 +169,20 @@ function renderApplicants(){
  }).join(''):'<p class="muted">No applicants match this filter.</p>';
 }
 $('applicants-list').addEventListener('click',async e=>{
- const button=e.target.closest('[data-save-application]');if(!button||company?.status!=='approved'||!user)return;
+ const button=e.target.closest('[data-save-application]');if(!button||(!admin && company?.status!=='approved')||!user)return;
  const id=button.dataset.saveApplication;
  const dropdown=$('applicants-list').querySelector('[data-application-status="'+id+'"]');
  const stage=dropdown?.value;
  if(!Object.prototype.hasOwnProperty.call(applicantStages,stage))return;
  const item=applicantRows.find(a=>a.id===id);if(!item)return;
- if(stage==='hired'&&!confirm('Mark as Hired in your private dashboard? This does not contact the applicant or create an employment agreement.'))return;
+ if(stage==='hired'&&!confirm('Mark as Hired for the company and Skill Link? This does not contact the applicant or create an employment agreement.'))return;
  button.disabled=true;$('applicants-status').textContent='Saving hiring stage…';
- const {data,error}=await client.rpc('set_company_application_status',{p_application_id:id,p_status:stage});
- if(error||data!==true){$('applicants-status').textContent='Could not save stage: '+(error?.message||'Permission denied');button.disabled=false;return}
+ const version = applicantVersion;
+ const params = {p_application_id:id,p_status:stage};
+ if(admin) params.p_previous=item.review_status;
+ const {data,error}=await client.rpc(admin?'skilllink_admin_set_stage':'set_company_application_status',params);
+ if(version!==applicantVersion)return;
+ if(error||data!==true){$('applicants-status').textContent='Could not save stage: '+(error?.message||'Refresh to check the latest stage');button.disabled=false;return}
  item.review_status=stage;
  renderApplicants();
  $('applicants-status').textContent='Saved as '+applicantStages[stage]+'. This is private tracking only; no applicant message was sent.';
